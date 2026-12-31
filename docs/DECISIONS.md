@@ -1,5 +1,12 @@
 # Decisions
 
+## 2026-12-31 — Player profiles never depend on one live FACEIT read
+
+- FACEIT's edge rejects individual requests from Cloudflare at random. Collector timestamps imply roughly 20% of requests succeed, and a profile needs six. `worker/player-profile.ts` serves a stored complete profile first, repairs partial live reads, and falls back to the collector archive for the 20 tracked pros.
+- A failed history read is reported as `historyAvailable: false`, never as an empty history, and partial or fallback profiles are never stored.
+- Stored data keeps its own time (`historyObservedAt`); missing ELO, level and rank stay missing.
+- Finished match details are kept in R2 (`last-good/v1/match-*.json`). Requests are not retried against the bot check; the lasting fix is FACEIT allowing this server-side client.
+
 ## 2026-12-02 — Full UI redesign; News limited to HLTV and Valve
 
 - User-directed redesign: concise copy, aligned layout, layered surfaces. One stylesheet, `app/ui.css`, replaces the imports of `globals.css`, `compact.css`, `editorial.css` and `arena.css` (files kept for legacy components and source tests).

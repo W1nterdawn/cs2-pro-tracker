@@ -6,7 +6,8 @@ import { translateNews, type AiBinding } from "./translate-news";
 import { generateRankingInsights } from "./ranking-insights";
 import { explainPlayerResponse } from "./player-analysis";
 import type { LabFeed } from '../app/lib/pro-lab';
-import { enrichPlayerResponse, enrichAnalysisResponse } from './profile-data';
+import { enrichAnalysisResponse } from './profile-data';
+import { nextProfileToWarm, servePlayerProfile } from './player-profile';
 
 interface Env {
   ASSETS: Fetcher;
@@ -67,7 +68,7 @@ const worker = {
     }
 
     if (request.method === 'GET' && /^\/api\/players\/[^/]+$/.test(url.pathname)) {
-      return enrichPlayerResponse(await handler.fetch(request, env, ctx), env.PRO_DATA);
+      return servePlayerProfile({ url, bucket: env.PRO_DATA, ctx, read: () => handler.fetch(request, env, ctx) });
     }
 
     const shellRoutes = new Set(["/", "/faceit", "/rankings", "/news", "/community", "/matches"]);
@@ -110,7 +111,7 @@ const worker = {
       return response;
     }
 
-    const cacheableApi = request.method === "GET" && (["/api/live", "/api/overview", "/api/rankings", "/api/news", "/api/events", "/api/events/standings", "/api/events/catalogue", "/api/search/players", "/api/faceit/matches", "/api/faceit/tracked-rankings"].includes(url.pathname) || /^\/api\/matches\/[a-zA-Z0-9-]{8,80}$/.test(url.pathname) || /^\/api\/players\/[^/]{1,60}$/.test(url.pathname));
+    const cacheableApi = request.method === "GET" && (["/api/live", "/api/overview", "/api/rankings", "/api/news", "/api/events", "/api/events/standings", "/api/events/catalogue", "/api/search/players", "/api/faceit/matches", "/api/faceit/tracked-rankings"].includes(url.pathname) || /^\/api\/matches\/[a-zA-Z0-9-]{8,80}$/.test(url.pathname));
     if (cacheableApi) {
       const cache = caches.default;
       const cacheUrl = new URL(request.url);
@@ -146,11 +147,11 @@ const FRESH_SECONDS: Array<[RegExp, number]> = [
   [/^\/api\/events\/standings$/, 3600],
   [/^\/api\/news$/, 900],
   [/^\/api\/matches\//, 3600],
-  [/^\/api\/players\//, 600],
 ];
 const freshFor = (pathname: string) => FRESH_SECONDS.find(([pattern]) => pattern.test(pathname))?.[1] ?? 300;
 const STORE_SECONDS = 7 * 86400;
-const refreshing = new Map<string, Promise<void>>();
+// Start times, not promises: a cancelled request must not block later refreshes.
+const refreshing = new Map<string, number>();
 
 function storedCopy(response: Response, body: string) {
   const headers = new Headers(response.headers);
@@ -180,16 +181,25 @@ async function refreshInto(request: Request, url: URL, env: Env, ctx: ExecutionC
   await cache.put(cacheKey, storedCopy(response, body));
   const key = lastGoodKey(url);
   if (key) await saveLastGood(env, key, new Response(body));
+  // This location just reached FACEIT: use it to refresh one tracked profile for everyone.
+  if (url.pathname === "/api/faceit/matches") ctx.waitUntil(warmProfile(request, env, ctx));
   return { response: new Response(body, { status: response.status, headers: response.headers }), healthy: true };
+}
+
+async function warmProfile(request: Request, env: Env, ctx: ExecutionContext) {
+  const lookup = await nextProfileToWarm(env.PRO_DATA);
+  if (!lookup) return;
+  const url = new URL(`/api/players/${encodeURIComponent(lookup)}`, request.url);
+  await servePlayerProfile({ url, bucket: env.PRO_DATA, ctx, read: () => handler.fetch(new Request(url), env, ctx) }).catch(() => undefined);
 }
 
 async function staleWhileRevalidate({ request, url, env, ctx, cache, cacheKey }: { request: Request; url: URL; env: Env; ctx: ExecutionContext; cache: Cache; cacheKey: Request }) {
   const cached = await cache.match(cacheKey);
   const background = () => {
     const id = cacheKey.url;
-    if (refreshing.has(id)) return;
+    if (Date.now() - (refreshing.get(id) || 0) < 30_000) return;
+    refreshing.set(id, Date.now());
     const job = refreshInto(new Request(request.url, { headers: request.headers }), url, env, ctx, cache, cacheKey).then(() => undefined, () => undefined).finally(() => refreshing.delete(id));
-    refreshing.set(id, job);
     ctx.waitUntil(job);
   };
   if (cached) {
@@ -205,7 +215,9 @@ async function staleWhileRevalidate({ request, url, env, ctx, cache, cacheKey }:
     return shared;
   }
   try {
-    const { response, healthy } = await refreshInto(request, url, env, ctx, cache, cacheKey);
+    const first = refreshInto(request, url, env, ctx, cache, cacheKey);
+    ctx.waitUntil(first.then(() => undefined, () => undefined));
+    const { response, healthy } = await first;
     if (!healthy && key) {
       const fallback = await readLastGood(env, key, url.pathname, true);
       if (fallback) return fallback;
@@ -227,8 +239,9 @@ function lastGoodKey(url: URL): string | null {
   if (url.pathname === "/api/faceit/matches") return "last-good/v1/faceit-matches.json";
   if (url.pathname === "/api/news") return "last-good/v1/news.json";
   if (url.pathname === "/api/events/standings") return "last-good/v1/standings.json";
-  const player = url.pathname.match(/^\/api\/players\/([^/]{1,60})$/)?.[1];
-  if (player) return `last-good/v1/player-${decodeURIComponent(player).toLowerCase().replace(/[^a-z0-9_-]/g, "_")}.json`;
+  // Finished matches never change, so one successful read serves every later visitor.
+  const match = url.pathname.match(/^\/api\/matches\/([a-zA-Z0-9-]{8,80})$/)?.[1];
+  if (match) return `last-good/v1/match-${match}.json`;
   if (url.pathname === "/api/events" || url.pathname === "/api/events/catalogue") {
     const event = url.searchParams.get("event") || "default";
     return /^(?:ps-)?\d{1,8}$|^default$/.test(event) ? `last-good/v1/events-${event}.json` : null;
