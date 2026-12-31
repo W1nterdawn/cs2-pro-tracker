@@ -13,18 +13,16 @@ const CACHE_TTL_MS = 5 * 60_000;
 const STALE_TTL_MS = 60 * 60_000;
 
 type CacheEntry = { value: any; expiresAt: number; staleUntil: number };
-type PlayerResult = { body: any; status: number };
+type PlayerResult = { body: any; status: number; partial?: boolean };
 const playerGlobal = globalThis as typeof globalThis & {
   __cs2PlayerCacheV4?: Map<string, CacheEntry>;
-  __cs2PlayerInflightV4?: Map<string, Promise<PlayerResult>>;
 };
 const playerCache = playerGlobal.__cs2PlayerCacheV4 ??= new Map<string, CacheEntry>();
-const playerInflight = playerGlobal.__cs2PlayerInflightV4 ??= new Map<string, Promise<PlayerResult>>();
 
 function playerResponse(result: PlayerResult) {
   return NextResponse.json(result.body, {
     status: result.status,
-    headers: result.status === 200 ? { "Cache-Control": "public, max-age=60, s-maxage=300, stale-while-revalidate=120" } : undefined,
+    headers: result.status !== 200 || result.partial ? { "Cache-Control": "no-store" } : { "Cache-Control": "public, max-age=60, s-maxage=300, stale-while-revalidate=120" },
   });
 }
 
@@ -111,13 +109,11 @@ export async function GET(request: Request, { params }: { params: Promise<{ nick
     return NextResponse.json(cached.value, { headers: { "Cache-Control": "public, max-age=60, s-maxage=300, stale-while-revalidate=120" } });
   }
 
-  const existing = playerInflight.get(cacheKey);
-  if (existing) return playerResponse(await existing);
-
-  const pending = (async () => {
+  // Requests are not shared: a visitor leaving would cancel the read for everyone waiting on it.
+  const load = async (): Promise<PlayerResult> => {
     try {
     const headers = officialHeaders();
-    if (!headers) return NextResponse.json({ error: "FACEIT 数据服务尚未配置" }, { status: 503 });
+    if (!headers) return { body: { error: "FACEIT 数据服务尚未配置" }, status: 503 };
     const profile = await fetchOfficial(targetId
       ? `${FACEIT_DATA}/players/${encodeURIComponent(targetId)}`
       : `${FACEIT_DATA}/players?nickname=${encodeURIComponent(tracked.lookup)}&game=cs2`, headers);
@@ -143,6 +139,9 @@ export async function GET(request: Request, { params }: { params: Promise<{ nick
     const detailedItems: any[] = detailedResult.status === "fulfilled" && Array.isArray(detailedResult.value?.items) ? detailedResult.value.items : [];
     const regionRankPayload = regionRankResult.status === "fulfilled" ? regionRankResult.value : null;
     const countryRankPayload = countryRankResult.status === "fulfilled" ? countryRankResult.value : null;
+    // A failed read is not an empty history; the worker fills these gaps from stored data.
+    const historyAvailable = historyResult.status === "fulfilled" && Array.isArray(historyResult.value?.items);
+    const statsAvailable = detailedResult.status === "fulfilled" && Array.isArray(detailedResult.value?.items);
     const detailedByMatch = new Map(detailedItems.map(item => [statText(item?.stats || {}, "Match Id"), item?.stats || {}]));
     const recentMatches = history.map((match: any) => {
       const factions = ["faction1", "faction2"] as const;
@@ -314,7 +313,10 @@ export async function GET(request: Request, { params }: { params: Promise<{ nick
         recentMatches,
       },
       updatedAt: new Date().toISOString(),
+      historyAvailable,
+      statsAvailable,
     };
+    if (!historyAvailable || !statsAvailable) return { body: value, status: 200, partial: true };
     playerCache.set(cacheKey, { value, expiresAt: now + CACHE_TTL_MS, staleUntil: now + STALE_TTL_MS });
     return { body: value, status: 200 };
     } catch (error) {
@@ -325,11 +327,6 @@ export async function GET(request: Request, { params }: { params: Promise<{ nick
       if (stale && stale.staleUntil > Date.now()) return { body: stale.value, status: 200 };
       return { body: { error: "FACEIT 数据暂时无法读取" }, status: 502 };
     }
-  })();
-  playerInflight.set(cacheKey, pending);
-  try {
-    return playerResponse(await pending);
-  } finally {
-    if (playerInflight.get(cacheKey) === pending) playerInflight.delete(cacheKey);
-  }
+  };
+  return playerResponse(await load());
 }

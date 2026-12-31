@@ -36,6 +36,8 @@ export type PlayerProfile = {
   frequentTeammates: Array<{ id: string; nickname: string; matches: number; winRate: number }>;
   recentMatches: PlayerSample[];
   archive?: { observedAt: string; storage: 'snapshot' | 'persistent'; stale: boolean };
+  /** Set when recentMatches came from storage because the live history could not be read. */
+  historyObservedAt?: string;
 };
 export type LivePlayer = {
   id: string; nickname: string; faceitNickname: string; team: string; avatar: string | null;
